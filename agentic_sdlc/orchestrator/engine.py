@@ -406,7 +406,9 @@ class Orchestrator:
             st.committed_changesets.append(cs.id)
         old_hash = st.output_hash
         st.output = out.output
-        st.output_hash = _hash(out.output)
+        # Output identity = what the agent *said* + what it *wrote*: a re-run that produces different
+        # file content must invalidate downstream stages even if its summary is identical.
+        st.output_hash = _hash({"output": out.output, "artifacts": cs.digest() if cs.changes else None})
         st.status = StageStatus.SUCCEEDED
         st.feedback.clear()
         for d in out.decisions:

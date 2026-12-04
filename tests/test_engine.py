@@ -250,3 +250,21 @@ def test_gate_failure_without_repair_retries_with_feedback(make_orch):
     assert seen[1] == ["need attempt 2"]
     assert isinstance(GateFailure("x"), Exception)
 
+
+def test_rerun_with_identical_output_but_new_artifacts_invalidates_children(make_orch, tmp_path):
+    """Regression: output identity must include what the agent wrote, not just what it reported."""
+    def req(ctx):
+        return {"amended": bool(ctx.shared["amendments"])}
+
+    def build(ctx):
+        ctx.changes.write("app/x.py", "V = 2\n" if ctx.shared["amendments"] else "V = 1\n")
+        return {"summary": "built 1 file"}  # identical summary on both runs
+
+    verify = FnAgent("verify", lambda c: {})
+    stages = [S("req"), S("build", deps=["req"], write_scope=["app/"]), S("verify", deps=["build"])]
+    o = make_orch(stages, [FnAgent("req", req), FnAgent("build", build), verify],
+                  scenario={"events": [{"after_stage": "verify", "type": "requirement_change",
+                                        "invalidate": "req", "text": "change"}]})
+    assert o.run() is RunStatus.SUCCEEDED
+    assert verify.calls == 2
+    assert (tmp_path / "repo/app/x.py").read_text() == "V = 2\n"
