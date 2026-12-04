@@ -1,0 +1,82 @@
+"""Unit tests for pure modules (validation, code generation, rate limiter{% if "redirect_cache" in features %}, cache{% endif %})."""
+from __future__ import annotations
+
+import pytest
+
+from app.codegen import ALPHABET, generate_code, is_valid_alias
+from app.ratelimit import RateLimiter
+from app.validation import InvalidURLError, validate_target_url
+{% if "redirect_cache" in features %}
+from app.cache import LRUCache
+{% endif %}
+
+
+def test_validate_normalises_scheme_and_host():
+    assert validate_target_url("HTTPS://Example.COM") == "https://example.com/"
+
+
+def test_validate_keeps_port_query_fragment():
+    assert validate_target_url("http://example.com:8080/p?q=1#f") == "http://example.com:8080/p?q=1#f"
+
+
+@pytest.mark.parametrize("bad", ["", " ", "http://", "mailto:a@b.c", "http://[::1]/", "http://192.168.1.1",
+                                 "http://printer.local/", "http://exa mple.com"])
+def test_validate_rejects(bad):
+    with pytest.raises(InvalidURLError):
+        validate_target_url(bad)
+
+
+def test_validate_length_limit():
+    with pytest.raises(InvalidURLError):
+        validate_target_url("https://example.com/" + "a" * 3000, max_length=2048)
+
+
+def test_private_allowed_when_configured():
+    assert validate_target_url("http://10.1.2.3/x", allow_private=True) == "http://10.1.2.3/x"
+
+
+def test_generate_code_alphabet_and_uniqueness():
+    codes = {generate_code(7) for _ in range(2000)}
+    assert len(codes) == 2000
+    assert all(len(c) == 7 and set(c) <= set(ALPHABET) for c in codes)
+
+
+def test_generate_code_min_length():
+    with pytest.raises(ValueError):
+        generate_code(3)
+
+
+def test_alias_rules():
+    assert is_valid_alias("spring_sale-1")
+    assert not is_valid_alias("docs") and not is_valid_alias("a/b")
+
+
+def test_rate_limiter_refills():
+    t = [0.0]
+    rl = RateLimiter(60, clock=lambda: t[0])  # 1 token / second, burst 60
+    assert all(rl.allow("k")[0] for _ in range(60))
+    allowed, retry = rl.allow("k")
+    assert not allowed and 0 < retry <= 1.0
+    t[0] += 1.0
+    assert rl.allow("k")[0]
+    assert rl.allow("other")[0]  # independent buckets
+
+
+def test_rate_limiter_bounds_memory():
+    rl = RateLimiter(10, max_keys=3)
+    for k in "abcde":
+        rl.allow(k)
+    assert len(rl._buckets) == 3
+{% if "redirect_cache" in features %}
+
+
+def test_lru_cache_evicts_least_recent():
+    c: LRUCache[str, int] = LRUCache(2)
+    c.put("a", 1)
+    c.put("b", 2)
+    assert c.get("a") == 1
+    c.put("c", 3)
+    assert c.get("b") is None and c.get("a") == 1 and c.get("c") == 3
+    c.invalidate("a")
+    assert c.get("a") is None
+{% endif %}

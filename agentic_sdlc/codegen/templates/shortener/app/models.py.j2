@@ -1,0 +1,46 @@
+"""API request / response schemas (the public contract)."""
+from __future__ import annotations
+
+from datetime import datetime
+
+from pydantic import BaseModel, Field
+
+
+class CreateLinkRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=4096, description="Absolute http(s) URL to shorten")
+    custom_alias: str | None = Field(None, pattern=r"^[A-Za-z0-9_-]{3,32}$",
+                                     description="Optional vanity code (3-32 chars: letters, digits, _ -)")
+    expires_at: datetime | None = Field(None, description="Optional absolute expiry (ISO-8601, UTC)")
+{% if "default_expiry" in features %}
+    ttl_days: int | None = Field(None, ge=1, description="Relative expiry in days (capped by server policy)")
+{% endif %}
+
+
+class LinkResponse(BaseModel):
+    code: str
+    short_url: str
+    target_url: str
+    created_at: datetime
+    expires_at: datetime | None
+    click_count: int
+
+
+{% if "analytics" in features %}
+class ReferrerCount(BaseModel):
+    referrer: str
+    clicks: int
+
+
+{% endif %}
+class StatsResponse(BaseModel):
+    code: str
+    click_count: int
+    last_accessed_at: datetime | None
+{% if "analytics" in features %}
+    clicks_by_day: dict[str, int] = Field(default_factory=dict, description="UTC day -> clicks (last 30 days)")
+    top_referrers: list[ReferrerCount] = Field(default_factory=list)
+{% endif %}
+
+
+class ErrorResponse(BaseModel):
+    detail: str

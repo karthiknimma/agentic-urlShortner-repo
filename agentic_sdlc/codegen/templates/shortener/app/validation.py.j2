@@ -1,0 +1,49 @@
+"""Target-URL validation: blocks unsafe schemes, credentials and internal hosts."""
+from __future__ import annotations
+
+import ipaddress
+from urllib.parse import urlsplit, urlunsplit
+
+ALLOWED_SCHEMES = frozenset({"http", "https"})
+BLOCKED_HOST_SUFFIXES = (".local", ".internal", ".localhost")
+
+
+class InvalidURLError(ValueError):
+    """Raised when a target URL is rejected."""
+
+
+def _is_private_host(host: str) -> bool:
+    if host == "localhost" or host.endswith(BLOCKED_HOST_SUFFIXES):
+        return True
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
+
+
+def validate_target_url(url: str, *, max_length: int = 2048, allow_private: bool = False,
+                        own_host: str | None = None) -> str:
+    """Return a normalised URL or raise InvalidURLError."""
+    candidate = (url or "").strip()
+    if not candidate:
+        raise InvalidURLError("url must not be empty")
+    if len(candidate) > max_length:
+        raise InvalidURLError(f"url exceeds {max_length} characters")
+    if any(ch.isspace() or ord(ch) < 32 for ch in candidate):
+        raise InvalidURLError("url contains whitespace or control characters")
+    parts = urlsplit(candidate)
+    scheme = parts.scheme.lower()
+    if scheme not in ALLOWED_SCHEMES:
+        raise InvalidURLError("only http and https URLs are allowed")
+    if not parts.hostname:
+        raise InvalidURLError("url must include a host")
+    if parts.username or parts.password:
+        raise InvalidURLError("credentials in URLs are not allowed")
+    host = parts.hostname.lower()
+    if not allow_private and _is_private_host(host):
+        raise InvalidURLError("private, loopback and internal hosts are not allowed")
+    if own_host and host == own_host.lower():
+        raise InvalidURLError("cannot shorten a URL that points at this service (redirect loop)")
+    netloc = host if parts.port is None else f"{host}:{parts.port}"
+    return urlunsplit((scheme, netloc, parts.path or "/", parts.query, parts.fragment))

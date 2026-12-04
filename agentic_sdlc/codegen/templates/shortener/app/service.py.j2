@@ -1,0 +1,153 @@
+"""Business logic. Framework-agnostic so it can be unit-tested without HTTP."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Callable
+from urllib.parse import urlsplit
+
+from .codegen import generate_code, is_valid_alias
+from .config import Settings
+from .repository import DuplicateCodeError, Link, LinkRepository
+from .validation import InvalidURLError, validate_target_url
+{% if "redirect_cache" in features %}
+from .cache import LRUCache
+{% endif %}
+
+MAX_CODE_ATTEMPTS = 5
+
+
+class LinkNotFound(LookupError):
+    pass
+
+
+class LinkExpired(LookupError):
+    pass
+
+
+class AliasUnavailable(ValueError):
+    pass
+
+
+class InvalidRequest(ValueError):
+    pass
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def is_expired(link: Link, now: datetime) -> bool:
+    """Single source of truth for expiry (inclusive: a link is dead *at* expires_at)."""
+    return link.expires_at is not None and _aware(link.expires_at) <= now
+
+
+class ShortenerService:
+    def __init__(self, repo: LinkRepository, settings: Settings, clock: Callable[[], datetime] = utcnow):
+        self.repo = repo
+        self.settings = settings
+        self.clock = clock
+        self._own_host = urlsplit(settings.base_url).hostname
+{% if "redirect_cache" in features %}
+        self.cache: LRUCache[str, Link] = LRUCache(settings.cache_size)
+{% endif %}
+
+    # ------------------------------------------------------------------ commands
+    def create(self, url: str, custom_alias: str | None = None, expires_at: datetime | None = None
+{%- if "default_expiry" in features %}, ttl_days: int | None = None{% endif %}) -> Link:
+        target = validate_target_url(url, max_length=self.settings.max_url_length,
+                                     allow_private=self.settings.allow_private_targets,
+                                     own_host=self._own_host)
+        now = self.clock()
+        expiry = self._resolve_expiry(now, expires_at{% if "default_expiry" in features %}, ttl_days{% endif %})
+        if custom_alias is not None:
+            if not is_valid_alias(custom_alias):
+                raise InvalidRequest("custom_alias is invalid or reserved")
+            try:
+                return self.repo.insert(Link(custom_alias, target, now, expiry))
+            except DuplicateCodeError as exc:
+                raise AliasUnavailable(f"alias '{custom_alias}' is already taken") from exc
+        for _ in range(MAX_CODE_ATTEMPTS):
+            try:
+                return self.repo.insert(Link(generate_code(self.settings.code_length), target, now, expiry))
+            except DuplicateCodeError:
+                continue
+        raise RuntimeError("could not allocate a unique short code")
+
+    def _resolve_expiry(self, now: datetime, expires_at: datetime | None
+{%- if "default_expiry" in features %}, ttl_days: int | None{% endif %}) -> datetime | None:
+{% if "default_expiry" in features %}
+        if expires_at is not None and ttl_days is not None:
+            raise InvalidRequest("provide either expires_at or ttl_days, not both")
+        max_expiry = now + timedelta(days=self.settings.max_ttl_days)
+        if expires_at is None:
+            expires_at = now + timedelta(days=ttl_days or self.settings.default_ttl_days)
+        expires_at = _aware(expires_at)
+        if expires_at > max_expiry:
+            raise InvalidRequest(f"expiry exceeds the maximum of {self.settings.max_ttl_days} days")
+{% else %}
+        if expires_at is None:
+            return None
+        expires_at = _aware(expires_at)
+{% endif %}
+        if expires_at <= now:
+            raise InvalidRequest("expires_at must be in the future")
+        return expires_at
+
+    def delete(self, code: str) -> None:
+        if not self.repo.soft_delete(code):
+            raise LinkNotFound(code)
+{% if "redirect_cache" in features %}
+        self.cache.invalidate(code)
+{% endif %}
+
+    # ------------------------------------------------------------------ queries
+    def get(self, code: str) -> Link:
+        link = self.repo.get(code)
+        if link is None:
+            raise LinkNotFound(code)
+        return link
+
+    def resolve(self, code: str, referrer: str | None = None) -> str:
+        """Return the redirect target and record the click. Raises LinkNotFound / LinkExpired."""
+{% if "redirect_cache" in features %}
+        link = self.cache.get(code)
+        if link is None:
+            link = self.repo.get(code)
+            if link is None:
+                raise LinkNotFound(code)
+            self.cache.put(code, link)
+{% else %}
+        link = self.repo.get(code)
+        if link is None:
+            raise LinkNotFound(code)
+{% endif %}
+        now = self.clock()
+        if is_expired(link, now):
+            raise LinkExpired(code)
+        self.repo.record_access(code, now, self._referrer_host(referrer))
+        return link.target_url
+
+    @staticmethod
+    def _referrer_host(referrer: str | None) -> str | None:
+        if not referrer:
+            return None
+        host = urlsplit(referrer).hostname
+        return host.lower()[:253] if host else None
+
+    def stats(self, code: str) -> dict:
+        link = self.get(code)
+        result = {"code": link.code, "click_count": link.click_count, "last_accessed_at": link.last_accessed_at}
+{% if "analytics" in features %}
+        since = (self.clock() - timedelta(days=30)).date().isoformat()
+        result["clicks_by_day"] = self.repo.clicks_by_day(code, since)
+        result["top_referrers"] = [{"referrer": r, "clicks": n} for r, n in self.repo.top_referrers(code)]
+{% endif %}
+        return result
+
+
+__all__ = ["ShortenerService", "LinkNotFound", "LinkExpired", "AliasUnavailable", "InvalidRequest",
+           "InvalidURLError", "is_expired", "utcnow"]

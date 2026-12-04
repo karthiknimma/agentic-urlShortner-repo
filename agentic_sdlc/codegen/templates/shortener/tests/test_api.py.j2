@@ -1,0 +1,102 @@
+"""Contract / integration tests for the HTTP API (acceptance criteria {{ ac_ids }})."""
+from __future__ import annotations
+
+from datetime import timedelta
+
+import pytest
+
+
+def test_healthz(client):
+    r = client.get("/healthz")
+    assert r.status_code == 200 and r.json() == {"status": "ok"}
+
+
+def test_create_and_redirect(client, make_link):
+    link = make_link("https://example.com/a")
+    assert len(link["code"]) == 7
+    assert link["short_url"] == f"http://sho.rt/{link['code']}"
+    r = client.get(f"/{link['code']}")
+    assert r.status_code == 307
+    assert r.headers["location"] == "https://example.com/a"
+    assert r.headers["cache-control"] == "no-store"
+
+
+def test_custom_alias_and_conflict(client, make_link):
+    link = make_link("https://example.com/b", custom_alias="promo-2026")
+    assert link["code"] == "promo-2026"
+    r = client.post("/api/v1/links", json={"url": "https://example.com/c", "custom_alias": "promo-2026"})
+    assert r.status_code == 409
+
+
+@pytest.mark.parametrize("alias", ["ab", "has space", "api", "x" * 40])
+def test_invalid_or_reserved_alias_rejected(client, alias):
+    r = client.post("/api/v1/links", json={"url": "https://example.com", "custom_alias": alias})
+    assert r.status_code == 422
+
+
+@pytest.mark.parametrize("url", [
+    "javascript:alert(1)", "ftp://example.com/file", "http://localhost:8080/admin",
+    "http://127.0.0.1/", "http://10.0.0.5/internal", "https://user:pass@example.com/",
+    "not a url", "http://sho.rt/loop",
+])
+def test_unsafe_urls_rejected(client, url):
+    r = client.post("/api/v1/links", json={"url": url})
+    assert r.status_code == 422, url
+
+
+def test_get_metadata_and_stats(client, make_link):
+    link = make_link()
+    for _ in range(3):
+        assert client.get(f"/{link['code']}").status_code == 307
+    meta = client.get(f"/api/v1/links/{link['code']}").json()
+    assert meta["click_count"] == 3
+    stats = client.get(f"/api/v1/links/{link['code']}/stats").json()
+    assert stats["click_count"] == 3 and stats["last_accessed_at"] is not None
+
+
+def test_unknown_code_returns_404(client):
+    assert client.get("/doesnotexist").status_code == 404
+    assert client.get("/api/v1/links/doesnotexist").status_code == 404
+
+
+def test_delete_link(client, make_link):
+    link = make_link()
+    assert client.delete(f"/api/v1/links/{link['code']}").status_code == 204
+    assert client.get(f"/{link['code']}").status_code == 404
+    assert client.delete(f"/api/v1/links/{link['code']}").status_code == 404
+
+
+def test_expired_link_returns_410_and_is_not_counted(client, make_link, clock):
+    expires = (clock.now + timedelta(days=1)).isoformat()
+    link = make_link(expires_at=expires)
+    assert client.get(f"/{link['code']}").status_code == 307
+    clock.now += timedelta(days=1)  # exactly at expiry => expired (inclusive)
+    assert client.get(f"/{link['code']}").status_code == 410
+    assert client.get(f"/api/v1/links/{link['code']}").json()["click_count"] == 1
+
+
+def test_expiry_in_the_past_rejected(client, clock):
+    r = client.post("/api/v1/links", json={"url": "https://example.com",
+                                           "expires_at": (clock.now - timedelta(minutes=1)).isoformat()})
+    assert r.status_code == 422
+
+
+def test_request_id_and_security_headers(client):
+    r = client.get("/healthz", headers={"X-Request-ID": "abc123"})
+    assert r.headers["x-request-id"] == "abc123"
+    assert r.headers["x-content-type-options"] == "nosniff"
+
+
+def test_rate_limit_returns_429_with_retry_after(clock):
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+    from tests.conftest import make_settings
+
+    app = create_app(make_settings(rate_limit_per_minute=2))
+    c = TestClient(app)
+{% if "api_key_auth" in features %}
+    c.headers.update({"X-API-Key": "test-key-1"})
+{% endif %}
+    codes = [c.post("/api/v1/links", json={"url": "https://example.com"}).status_code for _ in range(3)]
+    assert codes[:2] == [201, 201] and codes[2] == 429

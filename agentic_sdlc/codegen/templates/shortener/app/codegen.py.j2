@@ -1,0 +1,21 @@
+"""Short-code generation (cryptographically random base62)."""
+from __future__ import annotations
+
+import re
+import secrets
+import string
+
+ALPHABET = string.digits + string.ascii_letters
+RESERVED_CODES = frozenset({"api", "healthz", "docs", "redoc", "openapi.json", "static", "admin"})
+_ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{3,32}$")
+
+
+def generate_code(length: int = 7) -> str:
+    """62^7 ~= 3.5e12 codes; collisions are retried by the service."""
+    if length < 4:
+        raise ValueError("code length must be >= 4")
+    return "".join(secrets.choice(ALPHABET) for _ in range(length))
+
+
+def is_valid_alias(alias: str) -> bool:
+    return bool(_ALIAS_RE.match(alias)) and alias.lower() not in RESERVED_CODES

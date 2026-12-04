@@ -1,0 +1,21 @@
+"""API-key authentication for write endpoints (redirects stay public)."""
+from __future__ import annotations
+
+import hmac
+
+from fastapi import Header, HTTPException, status
+
+from .config import Settings
+
+
+def api_key_dependency(settings: Settings):
+    def require_api_key(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> str:
+        if not settings.api_keys:
+            # Fail closed: a deployment without provisioned keys cannot create links.
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "authentication is not configured")
+        if not x_api_key or not any(hmac.compare_digest(x_api_key, k) for k in settings.api_keys):
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid or missing API key",
+                                headers={"WWW-Authenticate": "ApiKey"})
+        return x_api_key
+
+    return require_api_key

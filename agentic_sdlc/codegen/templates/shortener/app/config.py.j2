@@ -1,0 +1,52 @@
+"""Runtime configuration, loaded from environment variables (12-factor)."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    return int(raw) if raw not in (None, "") else default
+
+
+@dataclass(frozen=True)
+class Settings:
+    database_url: str = "shortener.db"
+    base_url: str = "http://localhost:8000"
+    code_length: int = 7
+    max_url_length: int = 2048
+    rate_limit_per_minute: int = {{ p.rate_limit_per_minute }}
+    allow_private_targets: bool = False
+{% if "default_expiry" in features %}
+    default_ttl_days: int = {{ p.default_ttl_days }}
+    max_ttl_days: int = {{ p.max_ttl_days }}
+{% endif %}
+{% if "api_key_auth" in features %}
+    # Keys are provisioned via the SHORTENER_API_KEYS secret (comma separated), never in code.
+    api_keys: frozenset[str] = field(default_factory=frozenset)
+{% endif %}
+{% if "redirect_cache" in features %}
+    cache_size: int = {{ p.cache_size }}
+{% endif %}
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        return cls(
+            database_url=os.getenv("SHORTENER_DB", "shortener.db"),
+            base_url=os.getenv("SHORTENER_BASE_URL", "http://localhost:8000").rstrip("/"),
+            code_length=_env_int("SHORTENER_CODE_LENGTH", 7),
+            max_url_length=_env_int("SHORTENER_MAX_URL_LENGTH", 2048),
+            rate_limit_per_minute=_env_int("SHORTENER_RATE_LIMIT_PER_MINUTE", {{ p.rate_limit_per_minute }}),
+            allow_private_targets=os.getenv("SHORTENER_ALLOW_PRIVATE_TARGETS", "false").lower() == "true",
+{% if "default_expiry" in features %}
+            default_ttl_days=_env_int("SHORTENER_DEFAULT_TTL_DAYS", {{ p.default_ttl_days }}),
+            max_ttl_days=_env_int("SHORTENER_MAX_TTL_DAYS", {{ p.max_ttl_days }}),
+{% endif %}
+{% if "api_key_auth" in features %}
+            api_keys=frozenset(k.strip() for k in os.getenv("SHORTENER_API_KEYS", "").split(",") if k.strip()),
+{% endif %}
+{% if "redirect_cache" in features %}
+            cache_size=_env_int("SHORTENER_CACHE_SIZE", {{ p.cache_size }}),
+{% endif %}
+        )

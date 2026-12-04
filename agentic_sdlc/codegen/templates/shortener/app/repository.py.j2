@@ -1,0 +1,138 @@
+"""SQLite persistence. All SQL is parameterised; schema changes are additive only."""
+from __future__ import annotations
+
+import sqlite3
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS links (
+    code             TEXT PRIMARY KEY,
+    target_url       TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    expires_at       TEXT,
+    click_count      INTEGER NOT NULL DEFAULT 0,
+    last_accessed_at TEXT,
+    deleted          INTEGER NOT NULL DEFAULT 0
+);
+{% if "analytics" in features %}
+-- Click events for analytics. Data-minimisation: no IP or user agent is stored,
+-- only the referrer *host*.
+CREATE TABLE IF NOT EXISTS clicks (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    code          TEXT NOT NULL REFERENCES links(code),
+    clicked_at    TEXT NOT NULL,
+    day           TEXT NOT NULL,
+    referrer_host TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_clicks_code_day ON clicks(code, day);
+{% endif %}
+"""
+
+
+def _iso(dt: datetime | None) -> str | None:
+    return dt.astimezone(timezone.utc).isoformat() if dt else None
+
+
+def _dt(raw: str | None) -> datetime | None:
+    return datetime.fromisoformat(raw) if raw else None
+
+
+@dataclass
+class Link:
+    code: str
+    target_url: str
+    created_at: datetime
+    expires_at: datetime | None = None
+    click_count: int = 0
+    last_accessed_at: datetime | None = None
+
+
+class DuplicateCodeError(Exception):
+    """The short code already exists."""
+
+
+class LinkRepository:
+    def __init__(self, path: str = ":memory:"):
+        self._conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
+        with self._lock:
+            if path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.executescript(SCHEMA)
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def ping(self) -> bool:
+        with self._lock:
+            return self._conn.execute("SELECT 1").fetchone()[0] == 1
+
+    @staticmethod
+    def _row(row: sqlite3.Row | None) -> Link | None:
+        if row is None:
+            return None
+        return Link(row["code"], row["target_url"], _dt(row["created_at"]), _dt(row["expires_at"]),
+                    row["click_count"], _dt(row["last_accessed_at"]))
+
+    def insert(self, link: Link) -> Link:
+        try:
+            with self._lock:
+                self._conn.execute(
+                    "INSERT INTO links (code, target_url, created_at, expires_at) VALUES (?, ?, ?, ?)",
+                    (link.code, link.target_url, _iso(link.created_at), _iso(link.expires_at)),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise DuplicateCodeError(link.code) from exc
+        return link
+
+    def get(self, code: str) -> Link | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM links WHERE code = ? AND deleted = 0", (code,)).fetchone()
+        return self._row(row)
+
+    def record_access(self, code: str, at: datetime, referrer_host: str | None = None) -> None:
+        with self._lock:
+            self._conn.execute("BEGIN")
+            try:
+                self._conn.execute(
+                    "UPDATE links SET click_count = click_count + 1, last_accessed_at = ? WHERE code = ?",
+                    (_iso(at), code),
+                )
+{% if "analytics" in features %}
+                self._conn.execute(
+                    "INSERT INTO clicks (code, clicked_at, day, referrer_host) VALUES (?, ?, ?, ?)",
+                    (code, _iso(at), at.astimezone(timezone.utc).date().isoformat(), referrer_host),
+                )
+{% endif %}
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def soft_delete(self, code: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("UPDATE links SET deleted = 1 WHERE code = ? AND deleted = 0", (code,))
+        return cur.rowcount == 1
+{% if "analytics" in features %}
+
+    def clicks_by_day(self, code: str, since_day: str) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT day, COUNT(*) AS n FROM clicks WHERE code = ? AND day >= ? GROUP BY day ORDER BY day",
+                (code, since_day),
+            ).fetchall()
+        return {r["day"]: r["n"] for r in rows}
+
+    def top_referrers(self, code: str, limit: int = 5) -> list[tuple[str, int]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT COALESCE(referrer_host, 'direct') AS ref, COUNT(*) AS n FROM clicks "
+                "WHERE code = ? GROUP BY ref ORDER BY n DESC, ref ASC LIMIT ?",
+                (code, limit),
+            ).fetchall()
+        return [(r["ref"], r["n"]) for r in rows]
+{% endif %}
