@@ -1,0 +1,34 @@
+# Ambiguous: vague requirement -> clarification checkpoint -> re-plan -> mid-run amendment -> re-plan again.
+name: ambiguous-marketing-links
+kind: greenfield
+version: 1.0.0
+requirement: |
+  Marketing wants a link shortener for campaigns. It has to be secure and fast, and the team wants to see
+  how their links perform. Links shouldn't live forever.
+
+approvals:
+  "clarification:requirements":
+    approve: true
+    approver: product-owner
+    comment: "Clarified with marketing + security"
+    answers:
+      AMB-secure: "Only authenticated internal clients may create or delete links using an API key; redirects stay public; block private-network targets."
+      AMB-fast: "p95 redirect latency under 50 ms per instance; an in-process cache is acceptable."
+      AMB-perform: "Show total clicks, clicks per day and top referrers per link (analytics)."
+      AMB-expiry: "Default expiry 90 days, maximum 365 days."
+  "stage:design":  {approve: true, approver: architect, comment: "Approved"}
+  "stage:release": {approve: true, approver: release-manager, comment: "Ship 1.0.0"}
+  "changeset:*":   {approve: true, approver: tech-lead, comment: "Diff reviewed"}
+
+# Upstream change arrives after validation: requirements -> design -> code -> tests re-run (dynamic re-plan).
+events:
+  - after_stage: validation
+    type: requirement_change
+    actor: compliance-officer
+    text: "Compliance update: maximum link lifetime is 180 days and the default expiry is 30 days."
+
+fault_injection:
+  implementation:
+    # Subtle off-by-one in the expiry boundary from the fallback generator on its first run:
+    # validation must catch it and re-open implementation (repair loop).
+    - {attempt: 2, agent: template_codegen, run: 1, type: expiry_off_by_one}

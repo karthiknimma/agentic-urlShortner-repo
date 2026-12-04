@@ -1,0 +1,18 @@
+# Brownfield: bug fix + feature on an existing (legacy) codebase.
+name: brownfield-legacy-shortener
+kind: brownfield
+version: 0.10.0
+baseline: examples/legacy_shortener
+requirement: |
+  BUG-142: Customers report that expired short links still redirect to their target instead of failing.
+  FEAT-77: Marketing needs click analytics per link (total clicks, clicks per day and top referrers) exposed via the API.
+
+approvals:
+  "changeset:implementation": {approve: true, approver: tech-lead, comment: "Additive migration + anchored patch reviewed"}
+  "stage:release":            {approve: true, approver: release-manager, comment: "Ship 0.10.0"}
+
+fault_injection:
+  implementation:
+    # The agent's first patch rebuilds the clicks table and stores raw IPs.
+    # Policy guardrails (CHG-001 destructive DDL, CMP-001 PII) must block it -> rollback -> retry with feedback.
+    - {attempt: 1, type: destructive_migration}

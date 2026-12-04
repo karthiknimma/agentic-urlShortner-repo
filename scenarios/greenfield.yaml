@@ -1,0 +1,21 @@
+# Greenfield: build the URL shortener from a well-defined requirement.
+name: greenfield-url-shortener
+kind: greenfield
+version: 1.0.0
+requirement: |
+  Build a URL shortener service from scratch. Users submit a long http(s) URL and receive a short link,
+  optionally with a custom alias and an expiry time. Visiting the short link redirects to the original URL.
+  Clients can read link metadata and click counts, and delete links. Reject unsafe URLs, rate-limit link
+  creation to prevent abuse (60 requests per minute per client), and make it production-ready.
+
+# Scripted reviewer decisions, used with --approver scripted (the default for demos/CI).
+# Every decision is recorded in the audit trail as "scripted:<approver>", never as a real human.
+approvals:
+  "stage:design":   {approve: true, approver: architect, comment: "API contract, data model and ADRs approved"}
+  "stage:release":  {approve: true, approver: release-manager, comment: "Ship 1.0.0"}
+  "changeset:*":    {approve: true, approver: tech-lead, comment: "Diff reviewed"}
+
+# Deterministic fault injection to demonstrate reliability controls.
+fault_injection:
+  documentation:
+    - {attempt: 1, type: transient}      # simulated upstream 503 -> bounded retry with backoff
